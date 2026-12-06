@@ -2,7 +2,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-Home Assistant аддон для мониторинга лазерных станков с прошивкой **FluidNC** и **Grbl_ESP32** через MQTT.
+Home Assistant аддон для мониторинга лазерных станков (и любых станков с ЧПУ) на прошивке **FluidNC** и **Grbl_ESP32**. Публикует статус в MQTT и **сам создаёт устройства и сенсоры в Home Assistant** (MQTT Discovery) — вручную писать YAML не нужно.
 
 ## Установка
 
@@ -10,44 +10,93 @@ Home Assistant аддон для мониторинга лазерных ста�
 2. Нажмите ⋮ → **Репозитории**
 3. Добавьте: `https://github.com/PhantoMM78/hassio-fluidnc-monitor`
 4. Найдите **FluidNC Monitor** и нажмите **Установить**
-5. Перейдите на вкладку **Конфигурация** и укажите параметры
+5. На вкладке **Конфигурация** укажите IP ваших станков
 6. Нажмите **Запустить** и включите **Автозапуск**
+
+Для работы нужны установленные аддон **Mosquitto broker** и интеграция **MQTT**.
 
 ## Возможности
 
+- **MQTT Discovery**: для каждого станка создаётся устройство с сенсорами (статус, луч, работа, подача, мощность, позиция X/Y/Z)
+- **MQTT-учётные данные автоматически**: если пароль в настройках пуст, аддон берёт данные брокера у Supervisor (как Zigbee2MQTT), вручную заводить пользователя не нужно
 - Подключение к **FluidNC v3+** через WebSocket
 - Подключение к **Grbl_ESP32** (старые прошивки) через Telnet
-- Поддержка **нескольких лазеров** одновременно
-- Публикация статусов в **MQTT** → сенсоры в Home Assistant
-- Автоматическое переподключение при обрыве связи
-- Watchdog: принудительное переподключение если нет данных 60 секунд
-- Настройка через UI аддона без редактирования файлов
+- Любое количество станков одновременно
+- Работает и со станками, которые отдают позицию как `MPos`, и как `WPos`
+- Автоматическое переподключение, watchdog на 60 секунд без данных
+- Discovery переотправляется при перезапуске Home Assistant
 
 ## Конфигурация
 
 ```yaml
 mqtt_host: core-mosquitto    # хост MQTT брокера
 mqtt_port: 1883              # порт MQTT
-mqtt_user: ""                # логин (если требуется)
-mqtt_password: ""            # пароль (если требуется)
+mqtt_user: ""                # логин (оставьте пустым вместе с паролем — возьмётся у Supervisor)
+mqtt_password: ""            # пароль
 mqtt_prefix: fluidnc         # префикс MQTT топиков
-poll_interval: 2.0           # интервал опроса в секундах
+discovery: true              # создавать устройства в HA автоматически
+discovery_prefix: homeassistant   # префикс discovery (по умолчанию в HA — homeassistant)
+poll_interval: 2.0           # интервал опроса, секунд
 
 lasers:
-  - name: laser              # уникальное имя (используется в топиках)
-    host: 192.168.1.105      # IP адрес лазера
+  - name: laser              # уникальное имя: латиница, цифры, _ (топики и entity_id)
+    friendly_name: Laser     # необязательно: отображаемое имя устройства
+    host: 192.168.1.105      # IP адрес станка
     protocol: websocket      # websocket (FluidNC v3+) или telnet (Grbl_ESP32)
-    port: 81                 # порт (81 для WebSocket, 23 для Telnet)
+    port: 81                 # порт: у FluidNC WebSocket обычно 81 (у некоторых — 80), Telnet — 23
 
   - name: laser_mini
     host: 192.168.1.107
-    protocol: telnet
-    port: 23
+    protocol: websocket
+    port: 81
+```
+
+> Порт WebSocket зависит от версии прошивки и настроек. Если в логе `Errno 113` или соединение сразу закрывается — проверьте порт и протокол в веб-интерфейсе станка.
+
+### Авторизация MQTT
+
+- **Пароль не задан** → аддон получает адрес, логин и пароль брокера от Supervisor. Это рекомендуемый вариант.
+- **Пароль задан** → используются значения из настроек. Логины `homeassistant` и `addons` в аддоне Mosquitto зарезервированы, создайте отдельного пользователя.
+
+## Что создаётся в Home Assistant
+
+Для станка с именем `laser` (имя устройства «Laser») создаются сущности:
+
+| Сущность | Описание |
+|----------|----------|
+| `sensor.laser_status` | Состояние станка: Idle, Run, Hold, Alarm… |
+| `binary_sensor.laser_running` | Выполняется задание (состояние `Run`) |
+| `binary_sensor.laser_beam` | Лазер включён (мощность S > 0) |
+| `sensor.laser_feed_rate` | Подача, мм/мин |
+| `sensor.laser_power` | Мощность (значение S) |
+| `sensor.laser_position_x/y/z` | Позиция, мм |
+| `sensor.laser_pins` | Состояние входов (диагностика, по умолчанию выключен) |
+
+Идентификаторы строятся как `<домен>.<name>_<суффикс>`, где `name` — поле из настроек. Для `laser_mini` получится `sensor.laser_mini_status` и т. д.
+
+Доступность (`available`) привязана к каждому станку: если станок выключен, его сущности показываются как `unavailable`.
+
+### Переход со старых вручную описанных сенсоров
+
+Если раньше вы описывали MQTT-сенсоры в `configuration.yaml`:
+
+1. Удалите эти сенсоры из YAML и перезагрузите конфигурацию (или перезапустите HA).
+2. Перезапустите аддон — устройства создадутся заново.
+3. Если `entity_id` совпал со старым, он сохранится. Если у старой сущности остался след в реестре, новая получит суффикс `_2`: удалите старую в **Настройки → Устройства и службы → Сущности**.
+
+Если вы хотите оставить ручную настройку, поставьте `discovery: false`, топики описаны ниже.
+
+### Удаление устройства
+
+Удалите станок из `lasers`, затем удалите устройство в HA (**Настройки → Устройства → ⋮ → Удалить**). Retained-конфиги можно очистить вручную:
+
+```
+mosquitto_pub -r -n -t "homeassistant/sensor/fluidnc_laser/state/config"
 ```
 
 ## MQTT топики
 
-Для каждого лазера создаются следующие топики:
+Для каждого станка публикуются следующие топики:
 
 | Топик | Описание | Значения |
 |-------|----------|----------|
@@ -56,81 +105,10 @@ lasers:
 | `fluidnc/{name}/laser_on` | Лазерный луч активен | ON / OFF |
 | `fluidnc/{name}/spindle` | Мощность лазера | число |
 | `fluidnc/{name}/feed` | Скорость подачи | мм/мин |
-| `fluidnc/{name}/mpos_x` | Позиция X | мм |
-| `fluidnc/{name}/mpos_y` | Позиция Y | мм |
-| `fluidnc/{name}/mpos_z` | Позиция Z | мм |
+| `fluidnc/{name}/pos_x`, `pos_y`, `pos_z` | Позиция (MPos, а если станок отдаёт только WPos — WPos) | мм |
+| `fluidnc/{name}/mpos_x`…`mpos_a` | Машинная позиция | мм |
 | `fluidnc/{name}/available` | Доступность | online / offline |
 | `fluidnc/{name}/json` | Полный статус | JSON |
-
-## Сенсоры в Home Assistant
-
-Добавьте в `configuration.yaml` или отдельный пакет в `/config/conf/`:
-
-```yaml
-mqtt:
-  sensor:
-    - name: "Laser Статус"
-      unique_id: laser_state
-      state_topic: "fluidnc/laser/state"
-      availability_topic: "fluidnc/laser/available"
-      payload_available: "online"
-      payload_not_available: "offline"
-      icon: mdi:laser-pointer
-
-    - name: "Laser Мощность"
-      unique_id: laser_spindle
-      state_topic: "fluidnc/laser/spindle"
-      availability_topic: "fluidnc/laser/available"
-      payload_available: "online"
-      payload_not_available: "offline"
-      icon: mdi:brightness-7
-
-    - name: "Laser Скорость подачи"
-      unique_id: laser_feed
-      state_topic: "fluidnc/laser/feed"
-      availability_topic: "fluidnc/laser/available"
-      payload_available: "online"
-      payload_not_available: "offline"
-      unit_of_measurement: "мм/мин"
-      icon: mdi:speedometer
-
-    - name: "Laser Pos X"
-      unique_id: laser_pos_x
-      state_topic: "fluidnc/laser/mpos_x"
-      availability_topic: "fluidnc/laser/available"
-      payload_available: "online"
-      payload_not_available: "offline"
-      unit_of_measurement: "мм"
-
-    - name: "Laser Pos Y"
-      unique_id: laser_pos_y
-      state_topic: "fluidnc/laser/mpos_y"
-      availability_topic: "fluidnc/laser/available"
-      payload_available: "online"
-      payload_not_available: "offline"
-      unit_of_measurement: "мм"
-
-  binary_sensor:
-    - name: "Laser Работает"
-      unique_id: laser_job_running
-      state_topic: "fluidnc/laser/job_running"
-      availability_topic: "fluidnc/laser/available"
-      payload_available: "online"
-      payload_not_available: "offline"
-      payload_on: "ON"
-      payload_off: "OFF"
-      device_class: running
-
-    - name: "Laser Активен"
-      unique_id: laser_laser_on
-      state_topic: "fluidnc/laser/laser_on"
-      availability_topic: "fluidnc/laser/available"
-      payload_available: "online"
-      payload_not_available: "offline"
-      payload_on: "ON"
-      payload_off: "OFF"
-      device_class: running
-```
 
 ## Пример автоматизации вытяжки
 
@@ -141,8 +119,8 @@ mqtt:
   trigger:
     - platform: state
       entity_id:
-        - binary_sensor.laser_rabotaet
-        - binary_sensor.laser_mini_rabotaet
+        - binary_sensor.laser_running
+        - binary_sensor.laser_mini_running
       to: "on"
       for: "00:00:05"
   action:
@@ -155,25 +133,34 @@ mqtt:
   trigger:
     - platform: state
       entity_id:
-        - binary_sensor.laser_rabotaet
-        - binary_sensor.laser_mini_rabotaet
+        - binary_sensor.laser_running
+        - binary_sensor.laser_mini_running
       to: "off"
       for: "00:00:10"
   condition:
     - condition: template
-      value_template: "{{ states('binary_sensor.laser_rabotaet') != 'on' }}"
+      value_template: "{{ states('binary_sensor.laser_running') != 'on' }}"
     - condition: template
-      value_template: "{{ states('binary_sensor.laser_mini_rabotaet') != 'on' }}"
+      value_template: "{{ states('binary_sensor.laser_mini_running') != 'on' }}"
   action:
     - delay: "00:05:00"
     - condition: template
-      value_template: "{{ states('binary_sensor.laser_rabotaet') != 'on' }}"
+      value_template: "{{ states('binary_sensor.laser_running') != 'on' }}"
     - condition: template
-      value_template: "{{ states('binary_sensor.laser_mini_rabotaet') != 'on' }}"
+      value_template: "{{ states('binary_sensor.laser_mini_running') != 'on' }}"
     - action: switch.turn_off
       target:
         entity_id: switch.vytiazhka
 ```
+
+## Устранение неполадок
+
+| Симптом | Причина |
+|---------|---------|
+| Сенсоры `unavailable`, в логе Mosquitto `not authorised` | Не задан или неверен пароль MQTT. Очистите логин и пароль в настройках аддона — данные возьмутся у Supervisor |
+| В логе `Errno 113 Connect call failed` | Станок выключен, неверный IP/порт или станок получил другой IP |
+| Telnet: `Подключено!` и сразу `closed` | Порт принадлежит веб-серверу, а не Telnet. Для FluidNC используйте `websocket` |
+| Устройства не появились | Проверьте, что в интеграции MQTT включено обнаружение и совпадает `discovery_prefix` |
 
 ## Совместимость
 

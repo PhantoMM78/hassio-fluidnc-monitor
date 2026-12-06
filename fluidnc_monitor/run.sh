@@ -22,6 +22,8 @@ if [ -z "${MQTT_PASSWORD}" ]; then
 fi
 
 export MQTT_PREFIX="$(bashio::config 'mqtt_prefix')"
+export DISCOVERY="$(bashio::config 'discovery')"
+export DISCOVERY_PREFIX="$(bashio::config 'discovery_prefix')"
 export POLL_INTERVAL="$(bashio::config 'poll_interval')"
 export LASERS_JSON="$(bashio::config 'lasers')"
 

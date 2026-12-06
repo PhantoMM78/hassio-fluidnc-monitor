@@ -1,6 +1,6 @@
 name: "FluidNC Monitor"
-description: "Мониторинг лазеров FluidNC/Grbl через MQTT"
-version: "1.5.0"
+description: "Мониторинг лазеров FluidNC/Grbl через MQTT (с автоматическим созданием устройств в Home Assistant)"
+version: "1.6.0"
 slug: "fluidnc_monitor"
 init: false
 services:
@@ -18,25 +18,26 @@ options:
   mqtt_user: ""
   mqtt_password: ""
   mqtt_prefix: "fluidnc"
+  discovery: true
+  discovery_prefix: "homeassistant"
   poll_interval: 2.0
   lasers:
     - name: "laser"
-      host: "192.168.1.105"
+      host: "192.168.1.100"
       protocol: "websocket"
       port: 81
-    - name: "laser_mini"
-      host: "192.168.1.107"
-      protocol: "telnet"
-      port: 23
 schema:
   mqtt_host: str
-  mqtt_port: int
+  mqtt_port: port
   mqtt_user: str
-  mqtt_password: str
+  mqtt_password: password
   mqtt_prefix: str
+  discovery: bool
+  discovery_prefix: str
   poll_interval: float
   lasers:
     - name: str
+      friendly_name: str?
       host: str
-      protocol: str
-      port: int
+      protocol: list(websocket|telnet)
+      port: port
