@@ -171,11 +171,26 @@ def publish_status(client: mqtt.Client, name: str, data: dict):
     p(t["pos_z"],       f"{data['pos_z']:.3f}",                retain=True)
     p(t["pins"],        data["pins"],                           retain=True)
     p(t["json"],        json.dumps(data, ensure_ascii=False),   retain=True)
+    if TRACKER.update(name, bool(data["job_running"])):
+        publish_aggregate(client)
 
 def publish_availability(client: mqtt.Client, name: str, online: bool):
     payload = "online" if online else "offline"
-    client.publish(build_topics(name)["available"], payload, retain=True)
+    info = client.publish(build_topics(name)["available"], payload, retain=True)
     logging.getLogger(name).info(f"Availability → {payload}")
+    if not online and TRACKER.update(name, False):
+        # станок пропал из сети — считаем, что он больше не работает
+        publish_aggregate(client)
+    return info
+
+def monitor_topics(prefix: str = None) -> dict:
+    """Топики самого монитора и общего датчика «любой лазер работает»."""
+    base = MQTT_PREFIX if prefix is None else prefix
+    return {
+        "status":      f"{base}/monitor/status",
+        "any_running": f"{base}/any_running",
+        "any_attrs":   f"{base}/any_running/attributes",
+    }
 
 # ─────────────────────────────────────────────
 # MQTT Discovery (устройства и сенсоры в Home Assistant создаются сами)
@@ -220,6 +235,84 @@ def device_name(laser: dict) -> str:
         return friendly
     return str(laser["name"]).replace("_", " ").replace("-", " ").strip().title()
 
+# ─────────────────────────────────────────────
+# Общий датчик «любой лазер работает»
+# ─────────────────────────────────────────────
+
+class RunTracker:
+    """Следит за тем, какие станки сейчас выполняют задание."""
+
+    def __init__(self, lasers: list):
+        self.names = {l["name"]: device_name(l) for l in lasers}
+        self.running = {name: False for name in self.names}
+        self.last_started = None
+        self.last_finished = None
+        self.published = None
+
+    def update(self, name: str, running: bool) -> bool:
+        """Запоминает состояние станка. Возвращает True, если оно изменилось."""
+        if name not in self.running or self.running[name] == running:
+            return False
+        self.running[name] = running
+        if running:
+            self.last_started = self.names[name]
+        else:
+            self.last_finished = self.names[name]
+        return True
+
+    def snapshot(self):
+        """(состояние ON/OFF, словарь атрибутов) для публикации."""
+        active = [self.names[n] for n, r in self.running.items() if r]
+        attrs = {
+            "running_lasers": active,
+            "running_count": len(active),
+            "total_lasers": len(self.running),
+            "last_started": self.last_started,
+            "last_finished": self.last_finished,
+        }
+        return ("ON" if active else "OFF"), attrs
+
+TRACKER = RunTracker(LASERS)
+
+def publish_aggregate(client: mqtt.Client, force: bool = False):
+    """Публикует общий датчик, если он изменился (или force=True)."""
+    state, attrs = TRACKER.snapshot()
+    attrs_json = json.dumps(attrs, ensure_ascii=False, sort_keys=True)
+    if not force and TRACKER.published == (state, attrs_json):
+        return
+    TRACKER.published = (state, attrs_json)
+    t = monitor_topics()
+    # сначала атрибуты, затем состояние — чтобы триггер видел актуальные атрибуты
+    client.publish(t["any_attrs"], attrs_json, retain=True)
+    client.publish(t["any_running"], state, retain=True)
+    logging.getLogger("aggregate").info(f"Любой лазер работает: {state} {attrs['running_lasers']}")
+
+def build_discovery_aggregate(prefix: str = None, discovery_prefix: str = None):
+    """Discovery-конфиг общего датчика (топик, payload)."""
+    prefix = MQTT_PREFIX if prefix is None else prefix
+    discovery_prefix = DISCOVERY_PREFIX if discovery_prefix is None else discovery_prefix
+    node_id = slugify(f"{prefix}_monitor")
+    t = monitor_topics(prefix)
+    payload = {
+        "name": "Any Laser Running",
+        "unique_id": f"{node_id}_any_running",
+        "default_entity_id": f"binary_sensor.{slugify(prefix)}_any_running",
+        "state_topic": t["any_running"],
+        "json_attributes_topic": t["any_attrs"],
+        "payload_on": "ON",
+        "payload_off": "OFF",
+        "device_class": "running",
+        "icon": "mdi:laser-pointer",
+        "availability": [{"topic": t["status"]}],
+        "device": {
+            "identifiers": [node_id],
+            "name": "FluidNC Monitor",
+            "manufacturer": "FluidNC",
+            "model": "FluidNC Monitor addon",
+        },
+    }
+    return f"{discovery_prefix}/binary_sensor/{node_id}/any_running/config", payload
+
 def build_discovery(laser: dict, prefix: str = None, discovery_prefix: str = None) -> list:
     """Возвращает список (топик, payload-словарь) discovery-конфигов одного лазера."""
     prefix = MQTT_PREFIX if prefix is None else prefix
@@ -228,6 +321,7 @@ def build_discovery(laser: dict, prefix: str = None, discovery_prefix: str = Non
     slug = slugify(name)
     node_id = slugify(f"{prefix}_{name}")
     topics = build_topics(name, prefix)
+    monitor = monitor_topics(prefix)
     device = {
         "identifiers": [node_id],
         "name": device_name(laser),
@@ -244,9 +338,10 @@ def build_discovery(laser: dict, prefix: str = None, discovery_prefix: str = Non
             "unique_id": f"{node_id}_{e['key']}",
             "default_entity_id": f"{e['component']}.{slug}_{e['suffix']}",
             "state_topic": topics[e["topic"]],
-            "availability_topic": topics["available"],
-            "payload_available": "online",
-            "payload_not_available": "offline",
+            # доступен, только если онлайн и станок, и сам монитор
+            # (у монитора единственная «last will», она покрывает аварийное завершение)
+            "availability": [{"topic": topics["available"]}, {"topic": monitor["status"]}],
+            "availability_mode": "all",
             "device": device,
         }
         if e["component"] == "binary_sensor":
@@ -271,14 +366,17 @@ def build_discovery(laser: dict, prefix: str = None, discovery_prefix: str = Non
     return messages
 
 def publish_discovery(client: mqtt.Client):
-    """Публикует retained discovery-конфиги всех лазеров."""
+    """Публикует retained discovery-конфиги всех лазеров и общего датчика."""
     log = logging.getLogger("discovery")
     count = 0
     for laser in LASERS:
         for topic, payload in build_discovery(laser):
             client.publish(topic, json.dumps(payload, ensure_ascii=False), retain=True)
             count += 1
-    log.info(f"Опубликовано {count} discovery-конфигов для {len(LASERS)} лазер(ов)")
+    topic, payload = build_discovery_aggregate()
+    client.publish(topic, json.dumps(payload, ensure_ascii=False), retain=True)
+    count += 1
+    log.info(f"Опубликовано {count} discovery-конфигов для {len(LASERS)} лазер(ов) и общего датчика")
 
 # ─────────────────────────────────────────────
 # WebSocket воркер (FluidNC v3+)
@@ -430,6 +528,9 @@ async def main():
             log.error(f"MQTT: брокер отклонил подключение: {reason_code}")
         else:
             log.info(f"MQTT подключён к {MQTT_HOST}:{MQTT_PORT}")
+            # Монитор онлайн (его «last will» ставит offline при аварийном обрыве)
+            c.publish(monitor_topics()["status"], "online", retain=True)
+            publish_aggregate(c, force=True)
             if DISCOVERY:
                 # Публикуем при каждом (пере)подключении и подписываемся на birth-сообщение HA
                 c.subscribe(f"{DISCOVERY_PREFIX}/status")
@@ -447,8 +548,9 @@ async def main():
     client.on_connect = on_connect
     client.on_message = on_message
     client.on_disconnect = on_disconnect
-    for laser in LASERS:
-        client.will_set(build_topics(laser["name"])["available"], "offline", retain=True)
+    # У клиента может быть только одна «last will» — она на статус монитора,
+    # а сущности лазеров учитывают его через список availability.
+    client.will_set(monitor_topics()["status"], "offline", retain=True)
     client.connect(MQTT_HOST, MQTT_PORT, keepalive=60)
     client.loop_start()
 
@@ -461,6 +563,12 @@ async def main():
 async def shutdown(mqtt_client: mqtt.Client):
     for laser in LASERS:
         publish_availability(mqtt_client, laser["name"], False)
+    # при штатной остановке «last will» не срабатывает — сообщаем о выходе сами
+    info = mqtt_client.publish(monitor_topics()["status"], "offline", retain=True)
+    try:
+        info.wait_for_publish(timeout=3)
+    except Exception:
+        pass
     mqtt_client.loop_stop()
     mqtt_client.disconnect()
     sys.exit(0)

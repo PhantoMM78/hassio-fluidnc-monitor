@@ -99,7 +99,12 @@ class DiscoveryTests(unittest.TestCase):
         self.assertEqual(topic, "homeassistant/sensor/fluidnc_laser/state/config")
         self.assertEqual(p["default_entity_id"], "sensor.laser_status")
         self.assertEqual(p["state_topic"], "fluidnc/laser/state")
-        self.assertEqual(p["availability_topic"], "fluidnc/laser/available")
+        self.assertEqual(
+            p["availability"],
+            [{"topic": "fluidnc/laser/available"}, {"topic": "fluidnc/monitor/status"}],
+        )
+        self.assertEqual(p["availability_mode"], "all")
+        self.assertNotIn("availability_topic", p)
         topic, p = d["running"]
         self.assertEqual(topic, "homeassistant/binary_sensor/fluidnc_laser/running/config")
         self.assertEqual(p["default_entity_id"], "binary_sensor.laser_running")
@@ -175,6 +180,128 @@ class DiscoveryTests(unittest.TestCase):
         for topic, p in self.msgs(laser):
             self.assertNotIn(" ", topic.split("/")[2])
             self.assertRegex(p["default_entity_id"], r"^(sensor|binary_sensor)\.[a-z0-9_]+$")
+
+
+class FakeClient:
+    def __init__(self):
+        self.sent = []
+
+    def publish(self, topic, payload=None, retain=False, **kw):
+        self.sent.append((topic, payload, retain))
+
+
+LASERS3 = [
+    {"name": "laser", "host": "a"},
+    {"name": "laser_mini", "host": "b"},
+    {"name": "laser_3", "host": "c", "friendly_name": "Plotter"},
+]
+
+
+class RunTrackerTests(unittest.TestCase):
+    def setUp(self):
+        self.t = m.RunTracker(LASERS3)
+
+    def test_initial_state_off(self):
+        state, attrs = self.t.snapshot()
+        self.assertEqual(state, "OFF")
+        self.assertEqual(attrs["running_lasers"], [])
+        self.assertEqual(attrs["total_lasers"], 3)
+        self.assertIsNone(attrs["last_started"])
+
+    def test_start_and_finish_tracking(self):
+        self.assertTrue(self.t.update("laser_mini", True))
+        state, attrs = self.t.snapshot()
+        self.assertEqual(state, "ON")
+        self.assertEqual(attrs["running_lasers"], ["Laser Mini"])
+        self.assertEqual(attrs["last_started"], "Laser Mini")
+        self.assertTrue(self.t.update("laser_mini", False))
+        state, attrs = self.t.snapshot()
+        self.assertEqual(state, "OFF")
+        self.assertEqual(attrs["last_finished"], "Laser Mini")
+
+    def test_any_semantics_with_three_lasers(self):
+        self.t.update("laser", True)
+        self.t.update("laser_3", True)
+        self.assertEqual(self.t.snapshot()[1]["running_lasers"], ["Laser", "Plotter"])
+        self.t.update("laser", False)
+        state, attrs = self.t.snapshot()
+        self.assertEqual(state, "ON")  # третий ещё работает
+        self.assertEqual(attrs["last_finished"], "Laser")
+        self.t.update("laser_3", False)
+        state, attrs = self.t.snapshot()
+        self.assertEqual(state, "OFF")
+        self.assertEqual(attrs["last_finished"], "Plotter")
+
+    def test_no_change_returns_false(self):
+        self.assertFalse(self.t.update("laser", False))
+        self.t.update("laser", True)
+        self.assertFalse(self.t.update("laser", True))
+
+    def test_unknown_laser_ignored(self):
+        self.assertFalse(self.t.update("nope", True))
+        self.assertEqual(self.t.snapshot()[0], "OFF")
+
+
+class AggregateTests(unittest.TestCase):
+    def setUp(self):
+        self._old = m.TRACKER
+        m.TRACKER = m.RunTracker(LASERS3)
+
+    def tearDown(self):
+        m.TRACKER = self._old
+
+    def test_publish_only_on_change(self):
+        c = FakeClient()
+        m.publish_aggregate(c, force=True)
+        n = len(c.sent)
+        self.assertEqual(n, 2)
+        m.publish_aggregate(c)  # без изменений
+        self.assertEqual(len(c.sent), n)
+        m.TRACKER.update("laser", True)
+        m.publish_aggregate(c)
+        self.assertEqual(len(c.sent), n + 2)
+
+    def test_attributes_published_before_state(self):
+        c = FakeClient()
+        m.TRACKER.update("laser", True)
+        m.publish_aggregate(c, force=True)
+        self.assertEqual(c.sent[0][0], "fluidnc/any_running/attributes")
+        self.assertEqual(c.sent[1], ("fluidnc/any_running", "ON", True))
+        attrs = json.loads(c.sent[0][1])
+        self.assertEqual(attrs["running_lasers"], ["Laser"])
+
+    def test_offline_laser_counts_as_stopped(self):
+        c = FakeClient()
+        m.TRACKER.update("laser_mini", True)
+        m.publish_aggregate(c, force=True)
+        c.sent.clear()
+        m.publish_availability(c, "laser_mini", False)
+        topics = [t for t, _, _ in c.sent]
+        self.assertIn("fluidnc/laser_mini/available", topics)
+        self.assertIn(("fluidnc/any_running", "OFF", True), c.sent)
+
+    def test_publish_status_updates_aggregate(self):
+        c = FakeClient()
+        status = m.parse_grbl_status("<Run|MPos:0,0,0|FS:1000,100>")
+        m.publish_status(c, "laser_3", status)
+        self.assertIn(("fluidnc/any_running", "ON", True), c.sent)
+        attrs = json.loads(dict((t, p) for t, p, _ in c.sent)["fluidnc/any_running/attributes"])
+        self.assertEqual(attrs["running_lasers"], ["Plotter"])
+
+    def test_aggregate_discovery(self):
+        topic, p = m.build_discovery_aggregate("fluidnc", "homeassistant")
+        self.assertEqual(topic, "homeassistant/binary_sensor/fluidnc_monitor/any_running/config")
+        self.assertEqual(p["default_entity_id"], "binary_sensor.fluidnc_any_running")
+        self.assertEqual(p["state_topic"], "fluidnc/any_running")
+        self.assertEqual(p["json_attributes_topic"], "fluidnc/any_running/attributes")
+        self.assertEqual(p["availability"], [{"topic": "fluidnc/monitor/status"}])
+        self.assertEqual(p["device"]["name"], "FluidNC Monitor")
+        json.dumps(p)
+
+    def test_aggregate_discovery_custom_prefix(self):
+        topic, p = m.build_discovery_aggregate("cnc", "ha")
+        self.assertEqual(topic, "ha/binary_sensor/cnc_monitor/any_running/config")
+        self.assertEqual(p["default_entity_id"], "binary_sensor.cnc_any_running")
 
 
 if __name__ == "__main__":

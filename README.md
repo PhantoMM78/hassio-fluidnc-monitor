@@ -18,6 +18,7 @@ Home Assistant аддон для мониторинга лазерных ста�
 ## Возможности
 
 - **MQTT Discovery**: для каждого станка создаётся устройство с сенсорами (статус, луч, работа, подача, мощность, позиция X/Y/Z)
+- **Общий датчик «любой лазер работает»**: один `binary_sensor` на все станки, с названиями работающих и последнего запущенного/завершившего. Автоматизации (например, вытяжка) привязываются к нему и не требуют правок при добавлении станков
 - **MQTT-учётные данные автоматически**: если пароль в настройках пуст, аддон берёт данные брокера у Supervisor (как Zigbee2MQTT), вручную заводить пользователя не нужно
 - Подключение к **FluidNC v3+** через WebSocket
 - Подключение к **Grbl_ESP32** (старые прошивки) через Telnet
@@ -74,7 +75,22 @@ lasers:
 
 Идентификаторы строятся как `<домен>.<name>_<суффикс>`, где `name` — поле из настроек. Для `laser_mini` получится `sensor.laser_mini_status` и т. д.
 
-Доступность (`available`) привязана к каждому станку: если станок выключен, его сущности показываются как `unavailable`.
+Доступность привязана к каждому станку и к самому аддону: если станок выключен или аддон остановлен, сущности показываются как `unavailable`.
+
+### Общий датчик
+
+Устройство **FluidNC Monitor** содержит один датчик `binary_sensor.fluidnc_any_running` («Any Laser Running»): `on`, если работает хотя бы один станок. Добавили станок в `lasers`, и он автоматически учитывается. Если вы изменили `mqtt_prefix`, `entity_id` будет `binary_sensor.<prefix>_any_running`.
+
+Атрибуты датчика:
+
+| Атрибут | Значение |
+|---------|----------|
+| `running_lasers` | список названий станков, которые работают сейчас |
+| `running_count` / `total_lasers` | сколько работает / сколько всего |
+| `last_started` | станок, запущенный последним |
+| `last_finished` | станок, завершивший работу последним |
+
+Пример для шаблона в уведомлении: `{{ state_attr('binary_sensor.fluidnc_any_running', 'last_finished') }}`. Если станок пропадает из сети во время задания, он считается остановленным.
 
 ### Переход со старых вручную описанных сенсоров
 
@@ -107,10 +123,15 @@ mosquitto_pub -r -n -t "homeassistant/sensor/fluidnc_laser/state/config"
 | `fluidnc/{name}/feed` | Скорость подачи | мм/мин |
 | `fluidnc/{name}/pos_x`, `pos_y`, `pos_z` | Позиция (MPos, а если станок отдаёт только WPos — WPos) | мм |
 | `fluidnc/{name}/mpos_x`…`mpos_a` | Машинная позиция | мм |
-| `fluidnc/{name}/available` | Доступность | online / offline |
+| `fluidnc/{name}/available` | Доступность станка | online / offline |
 | `fluidnc/{name}/json` | Полный статус | JSON |
+| `fluidnc/any_running` | Хотя бы один станок работает | ON / OFF |
+| `fluidnc/any_running/attributes` | Атрибуты общего датчика | JSON |
+| `fluidnc/monitor/status` | Доступность самого аддона | online / offline |
 
 ## Пример автоматизации вытяжки
+
+Автоматизации привязаны к общему датчику, поэтому при добавлении станков их менять не нужно.
 
 ```yaml
 - alias: "Лазер — Вытяжка ВКЛ"
@@ -118,36 +139,35 @@ mosquitto_pub -r -n -t "homeassistant/sensor/fluidnc_laser/state/config"
   max_exceeded: silent
   trigger:
     - platform: state
-      entity_id:
-        - binary_sensor.laser_running
-        - binary_sensor.laser_mini_running
+      entity_id: binary_sensor.fluidnc_any_running
       to: "on"
       for: "00:00:05"
+  condition:
+    - condition: state
+      entity_id: switch.vytiazhka
+      state: "off"
   action:
     - action: switch.turn_on
       target:
         entity_id: switch.vytiazhka
 
-- alias: "Лазер — Вытяжка ВЫКЛ через 5 минут"
+- alias: "Лазер — Вытяжка ВЫКЛ через 2 минуты"
   mode: restart
   trigger:
     - platform: state
-      entity_id:
-        - binary_sensor.laser_running
-        - binary_sensor.laser_mini_running
+      entity_id: binary_sensor.fluidnc_any_running
+      from: "on"
       to: "off"
-      for: "00:00:10"
+      for: "00:00:30"
   condition:
-    - condition: template
-      value_template: "{{ states('binary_sensor.laser_running') != 'on' }}"
-    - condition: template
-      value_template: "{{ states('binary_sensor.laser_mini_running') != 'on' }}"
+    - condition: state
+      entity_id: switch.vytiazhka
+      state: "on"
   action:
-    - delay: "00:05:00"
-    - condition: template
-      value_template: "{{ states('binary_sensor.laser_running') != 'on' }}"
-    - condition: template
-      value_template: "{{ states('binary_sensor.laser_mini_running') != 'on' }}"
+    - delay: "00:02:00"
+    - condition: state
+      entity_id: binary_sensor.fluidnc_any_running
+      state: "off"
     - action: switch.turn_off
       target:
         entity_id: switch.vytiazhka

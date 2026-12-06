@@ -1,6 +1,6 @@
 name: "FluidNC Monitor"
 description: "Мониторинг лазеров FluidNC/Grbl через MQTT (с автоматическим созданием устройств в Home Assistant)"
-version: "1.6.0"
+version: "1.7.0"
 slug: "fluidnc_monitor"
 init: false
 services:
