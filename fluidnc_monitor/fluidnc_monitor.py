@@ -274,14 +274,30 @@ async def main():
     for l in LASERS:
         log.info(f"  Лазер: {l['name']} {l['host']}:{l.get('port')} ({l.get('protocol','websocket')})")
 
-    client = mqtt.Client(client_id="fluidnc_monitor", clean_session=True)
+    client = mqtt.Client(
+        mqtt.CallbackAPIVersion.VERSION2,
+        client_id="fluidnc_monitor",
+        clean_session=True,
+    )
     if MQTT_USER:
-        client.username_pw_set(MQTT_USER, MQTT_PASSWORD)
+        client.username_pw_set(MQTT_USER, MQTT_PASSWORD or None)
+
+    def on_connect(c, userdata, flags, reason_code, properties):
+        if reason_code.is_failure:
+            log.error(f"MQTT: брокер отклонил подключение: {reason_code}")
+        else:
+            log.info(f"MQTT подключён к {MQTT_HOST}:{MQTT_PORT}")
+
+    def on_disconnect(c, userdata, flags, reason_code, properties):
+        if reason_code.is_failure:
+            log.warning(f"MQTT: соединение потеряно: {reason_code}")
+
+    client.on_connect = on_connect
+    client.on_disconnect = on_disconnect
     for laser in LASERS:
         client.will_set(build_topics(laser["name"])["available"], "offline", retain=True)
     client.connect(MQTT_HOST, MQTT_PORT, keepalive=60)
     client.loop_start()
-    log.info(f"MQTT подключён к {MQTT_HOST}:{MQTT_PORT}")
 
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):

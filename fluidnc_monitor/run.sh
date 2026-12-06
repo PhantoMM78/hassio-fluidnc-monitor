@@ -1,11 +1,28 @@
-#!/bin/sh
-echo "FluidNC Monitor starting..."
-CONFIG_PATH=/data/options.json
-export MQTT_HOST=$(jq -r '.mqtt_host' $CONFIG_PATH)
-export MQTT_PORT=$(jq -r '.mqtt_port' $CONFIG_PATH)
-export MQTT_USER=$(jq -r '.mqtt_user' $CONFIG_PATH)
-export MQTT_PASSWORD=$(jq -r '.mqtt_password' $CONFIG_PATH)
-export MQTT_PREFIX=$(jq -r '.mqtt_prefix' $CONFIG_PATH)
-export POLL_INTERVAL=$(jq -r '.poll_interval' $CONFIG_PATH)
-export LASERS_JSON=$(jq -c '.lasers' $CONFIG_PATH)
+#!/usr/bin/with-contenv bashio
+bashio::log.info "FluidNC Monitor starting..."
+
+# Значения из опций аддона (ручная настройка)
+export MQTT_HOST="$(bashio::config 'mqtt_host')"
+export MQTT_PORT="$(bashio::config 'mqtt_port')"
+export MQTT_USER="$(bashio::config 'mqtt_user')"
+export MQTT_PASSWORD="$(bashio::config 'mqtt_password')"
+
+# Если пароль в опциях не задан — берём учётные данные брокера у Supervisor
+# (как это делает Zigbee2MQTT). Нужен `services: mqtt:want` в config.yaml.
+if [ -z "${MQTT_PASSWORD}" ]; then
+    if bashio::services.available "mqtt"; then
+        export MQTT_HOST="$(bashio::services mqtt "host")"
+        export MQTT_PORT="$(bashio::services mqtt "port")"
+        export MQTT_USER="$(bashio::services mqtt "username")"
+        export MQTT_PASSWORD="$(bashio::services mqtt "password")"
+        bashio::log.info "MQTT: учётные данные получены от Supervisor (пользователь ${MQTT_USER})"
+    else
+        bashio::log.warning "MQTT: пароль не задан и сервис mqtt недоступен — подключение без пароля"
+    fi
+fi
+
+export MQTT_PREFIX="$(bashio::config 'mqtt_prefix')"
+export POLL_INTERVAL="$(bashio::config 'poll_interval')"
+export LASERS_JSON="$(bashio::config 'lasers')"
+
 exec python3 /fluidnc_monitor.py
