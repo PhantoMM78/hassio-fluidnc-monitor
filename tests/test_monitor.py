@@ -182,6 +182,42 @@ class DiscoveryTests(unittest.TestCase):
             self.assertRegex(p["default_entity_id"], r"^(sensor|binary_sensor)\.[a-z0-9_]+$")
 
 
+class LoadLasersTests(unittest.TestCase):
+    ONE = {"name": "laser", "host": "1.2.3.4", "protocol": "websocket", "port": 81}
+
+    def test_array_of_objects(self):
+        raw = json.dumps([self.ONE, dict(self.ONE, name="laser_mini")])
+        lasers = m.load_lasers(raw)
+        self.assertEqual([l["name"] for l in lasers], ["laser", "laser_mini"])
+
+    def test_single_object(self):
+        self.assertEqual(m.load_lasers(json.dumps(self.ONE)), [self.ONE])
+
+    def test_one_object_per_line(self):
+        raw = json.dumps(self.ONE) + "\n" + json.dumps(dict(self.ONE, name="b"))
+        self.assertEqual([l["name"] for l in m.load_lasers(raw)], ["laser", "b"])
+
+    def test_empty_gives_defaults(self):
+        self.assertEqual(len(m.load_lasers("")), 2)
+
+    def test_list_of_strings_is_rejected_with_clear_message(self):
+        # именно так выглядела поломка в 1.7.0
+        with self.assertRaisesRegex(ValueError, r"lasers\[0\] должен быть объектом"):
+            m.load_lasers('["name", "host", "protocol", "port"]')
+
+    def test_missing_fields_and_duplicates(self):
+        with self.assertRaisesRegex(ValueError, "host"):
+            m.load_lasers(json.dumps([{"name": "x"}]))
+        with self.assertRaisesRegex(ValueError, "уникальными"):
+            m.load_lasers(json.dumps([self.ONE, self.ONE]))
+
+    def test_garbage(self):
+        with self.assertRaises(ValueError):
+            m.load_lasers("not json")
+        with self.assertRaises(ValueError):
+            m.load_lasers("[]")
+
+
 class FakeClient:
     def __init__(self):
         self.sent = []
