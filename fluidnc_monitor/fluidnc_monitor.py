@@ -37,15 +37,45 @@ def _env_bool(name: str, default: bool) -> bool:
 DISCOVERY        = _env_bool("DISCOVERY", True)
 DISCOVERY_PREFIX = os.environ.get("DISCOVERY_PREFIX", "homeassistant") or "homeassistant"
 
-# Лазеры из JSON переменной или дефолт
-_lasers_json = os.environ.get("LASERS_JSON", "")
-if _lasers_json:
-    LASERS = json.loads(_lasers_json)
-else:
-    LASERS = [
-        {"name": "laser",      "host": "192.168.1.105", "protocol": "websocket", "port": 81},
-        {"name": "laser_mini", "host": "192.168.1.107", "protocol": "telnet",    "port": 23},
-    ]
+DEFAULT_LASERS = [
+    {"name": "laser",      "host": "192.168.1.105", "protocol": "websocket", "port": 81},
+    {"name": "laser_mini", "host": "192.168.1.107", "protocol": "telnet",    "port": 23},
+]
+
+def load_lasers(raw: str) -> list:
+    """Разбирает LASERS_JSON в список словарей с обязательными name и host.
+
+    Принимает массив объектов, одиночный объект или JSON-объекты по одному
+    на строку. При неверном формате падает с понятным сообщением вместо
+    неочевидной ошибки где-то дальше по коду.
+    """
+    raw = (raw or "").strip()
+    if not raw:
+        return [dict(l) for l in DEFAULT_LASERS]
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError:
+        try:
+            data = [json.loads(line) for line in raw.splitlines() if line.strip()]
+        except json.JSONDecodeError as e:
+            raise ValueError(f"LASERS_JSON не является корректным JSON: {e}") from e
+    if isinstance(data, dict):
+        data = [data]
+    if not isinstance(data, list) or not data:
+        raise ValueError(f"lasers должен быть непустым списком, получено: {raw[:200]!r}")
+    for i, laser in enumerate(data):
+        if not isinstance(laser, dict):
+            raise ValueError(
+                f"lasers[{i}] должен быть объектом с полями name и host, получено: {laser!r}"
+            )
+        for key in ("name", "host"):
+            if not laser.get(key):
+                raise ValueError(f"lasers[{i}]: не задано поле '{key}'")
+    names = [slugify(l["name"]) for l in data]
+    if len(names) != len(set(names)):
+        raise ValueError("lasers: имена станков должны быть уникальными")
+    return data
+
 
 # ─────────────────────────────────────────────
 # Логирование
@@ -271,6 +301,9 @@ class RunTracker:
             "last_finished": self.last_finished,
         }
         return ("ON" if active else "OFF"), attrs
+
+# Лазеры из переменной LASERS_JSON (её задаёт run.sh) или значения по умолчанию
+LASERS = load_lasers(os.environ.get("LASERS_JSON", ""))
 
 TRACKER = RunTracker(LASERS)
 
